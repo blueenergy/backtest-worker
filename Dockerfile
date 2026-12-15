@@ -2,8 +2,10 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system deps
-RUN apt-get update && apt-get install -y --no-install-recommends gcc && rm -rf /var/lib/apt/lists/*
+# No compiler: every dependency here ships a cp311 wheel, and the CI log
+# shows zero source builds -- gcc was 84 MB of the image for nothing.
+# libstdc++6, which numpy and pandas link against, is already in the base
+# image (python:3.11-slim ships 14.2.0-19).
 
 # Copy local dependency packages (context = trading root)
 COPY data-access-lib /deps/data-access-lib
