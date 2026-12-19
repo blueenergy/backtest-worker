@@ -37,6 +37,7 @@ from stock_data_access import StockPriceDataAccess, get_trading_dates
 from stock_data_access.mongo_context import get_db as get_data_db
 
 from worker.simple_backtest_runner import SimpleBacktestRunner
+from worker.signal_metrics import compute_signal_returns
 from quant_strategies.strategies import STRATEGY_MAP
 
 
@@ -390,8 +391,14 @@ def main() -> None:
 
         # Save ALL trades (buy + sell) for K-line chart display
         all_trades = results.get("trades", []) or []
+        signal_stats = compute_signal_returns(
+            all_trades,
+            last_close=results.get("last_close"),
+            last_date=results.get("last_date") or end_date,
+            by_quantity=True,
+        )
         has_buy = False
-        for tr in all_trades:
+        for trade_index, tr in enumerate(all_trades):
             dt_str = tr.get("datetime")  # 'YYYY-MM-DD HH:MM:SS'
             action = (tr.get("action") or "").lower()
             if not dt_str or not isinstance(dt_str, str):
@@ -468,6 +475,7 @@ def main() -> None:
                         "hist_sharpe_ratio": metrics.get("sharpe_ratio", 0),
                         "hist_max_drawdown": metrics.get("max_drawdown", 0),
                         "qualified": qualified,
+                        **(signal_stats[trade_index] or {}),
                     }
 
                     pool_coll.update_one(

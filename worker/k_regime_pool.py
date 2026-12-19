@@ -18,6 +18,8 @@ from stock_data_access.regime import (
     build_regime_cash_schedule,
 )
 
+from .signal_metrics import compute_signal_returns
+
 STRATEGY_KEY = "k_regime"
 DEFAULT_PRESET = "k_regime_default"
 DEFAULT_REGIME_RULE = "k_slow_anchor_with_vol_and_atr"
@@ -335,9 +337,16 @@ def build_trade_docs(
         "hist_calmar_ratio": metrics.get("hist_calmar_ratio", 0.0),
     }
     cutoff = yyyymmdd(pool_start)
+    trades = list(evaluation.get("trades") or [])
+    signal_stats = compute_signal_returns(
+        trades,
+        last_close=evaluation.get("last_close"),
+        last_date=evaluation.get("last_date"),
+        by_quantity=False,
+    )
     history: List[Dict[str, Any]] = []
     pool: List[Dict[str, Any]] = []
-    for trade in evaluation.get("trades") or []:
+    for trade_index, trade in enumerate(trades):
         date = yyyymmdd(trade.get("date"))
         action = str(trade.get("action") or "").upper()
         if not date or action not in {"BUY", "SELL"}:
@@ -374,6 +383,7 @@ def build_trade_docs(
                     "last_datetime": doc["datetime"],
                     "last_label": evaluation.get("last_label"),
                     **hist_block,
+                    **(signal_stats[trade_index] or {}),
                 }
             )
     return history, pool

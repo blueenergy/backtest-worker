@@ -7,6 +7,8 @@ are all faked, so these run under `pytest -m "not integration"` in CI.
 from argparse import Namespace
 from types import SimpleNamespace
 
+import pytest
+
 import daily_full_market_screening as d
 
 END_DATE = "20260612"
@@ -303,3 +305,38 @@ def test_arg_defaults_match_production_thresholds(monkeypatch):
     assert args.min_win_rate == 0.50
     assert args.min_trades == 3
     assert args.min_return == 0.03
+
+
+# ---------------------------------------------------------------------------
+# Signal-level return fields on pool docs
+# ---------------------------------------------------------------------------
+
+
+def test_pool_doc_includes_closed_and_open_signal_returns(monkeypatch):
+    closed = make_results(
+        [
+            make_trade("20260601 10:00:00", "buy", price=10.0),
+            make_trade("20260605 10:00:00", "sell", price=12.0),
+        ]
+    )
+    closed["last_close"] = 11.0
+    closed["last_date"] = END_DATE
+
+    open_ = make_results([make_trade("20260610 10:00:00", "buy", price=10.0)])
+    open_["last_close"] = 11.0
+    open_["last_date"] = END_DATE
+
+    pool, _ = run_screening(
+        monkeypatch,
+        make_args(),
+        {"000020.SZ": closed, "000021.SZ": open_},
+    )
+    by_symbol = {doc["symbol"]: doc for _, doc in pool.upserts}
+
+    assert by_symbol["000020.SZ"]["signal_return"] == pytest.approx(0.2)
+    assert by_symbol["000020.SZ"]["signal_status"] == "closed"
+    assert by_symbol["000020.SZ"]["signal_exit_date"] == "20260605"
+
+    assert by_symbol["000021.SZ"]["signal_return"] == pytest.approx(0.1)
+    assert by_symbol["000021.SZ"]["signal_status"] == "open"
+    assert by_symbol["000021.SZ"]["signal_exit_date"] == END_DATE

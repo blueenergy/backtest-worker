@@ -1,6 +1,8 @@
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from worker.k_regime_pool import (
     DEFAULT_PRESET,
     STRATEGY_KEY,
@@ -174,6 +176,36 @@ def test_build_trade_docs_pool_is_buy_only_and_honors_lookback():
     assert [doc["date"] for doc in pool] == ["20240210"]
     assert pool[0]["industry"] == "电力设备"
     assert pool[0]["hist_calmar_ratio"] == 0.4
+
+
+def test_build_trade_docs_attaches_signal_returns():
+    evaluation = {
+        "last_label": "bull",
+        "last_close": 14.0,
+        "last_date": "20240220",
+        "metrics": {"hist_return": 0.1},
+        "trades": [
+            {"date": "20240103", "action": "BUY", "price": 10.0, "pnl": 0, "cumulative_pnl": 0},
+            {"date": "20240120", "action": "SELL", "price": 12.0, "pnl": 0.2, "cumulative_pnl": 0.2},
+            {"date": "20240210", "action": "BUY", "price": 12.5, "pnl": 0, "cumulative_pnl": 0.2},
+        ],
+    }
+    _, pool = build_trade_docs(
+        symbol="300750.SZ",
+        name="宁德时代",
+        industry="电力设备",
+        preset=DEFAULT_PRESET,
+        params={},
+        evaluation=evaluation,
+        pool_start="20240101",
+    )
+    by_date = {doc["date"]: doc for doc in pool}
+    assert by_date["20240103"]["signal_return"] == pytest.approx(0.2)
+    assert by_date["20240103"]["signal_status"] == "closed"
+    assert by_date["20240103"]["signal_exit_date"] == "20240120"
+    assert by_date["20240210"]["signal_return"] == pytest.approx(14.0 / 12.5 - 1.0)
+    assert by_date["20240210"]["signal_status"] == "open"
+    assert by_date["20240210"]["signal_exit_date"] == "20240220"
 
 
 def test_screening_scheduler_runs_the_k_regime_scan():

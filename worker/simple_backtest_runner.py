@@ -572,9 +572,36 @@ class SimpleBacktestRunner:
             'trades': trades,
             'equity_curve': equity_curve,
         }
-        
+        last_bar = self._last_bar_summary(price_frame)
+        if last_bar:
+            results.update(last_bar)
+
         return results
-    
+
+    @staticmethod
+    def _last_bar_summary(price_frame) -> Dict[str, Any]:
+        """Latest bar close/date for marking open signal-level returns."""
+        if price_frame is None or getattr(price_frame, 'empty', True):
+            return {}
+        try:
+            closes = price_frame['close']
+            last_close = float(closes.iloc[-1] if hasattr(closes, 'iloc') else closes[-1])
+        except Exception:
+            return {}
+        summary: Dict[str, Any] = {'last_close': last_close}
+        try:
+            raw = price_frame.index[-1]
+            if hasattr(raw, 'strftime'):
+                stamp = raw.strftime('%Y%m%d')
+            else:
+                digits = str(raw).replace('-', '').replace('/', '').replace(' ', '')[:8]
+                stamp = digits if len(digits) == 8 and digits.isdigit() else ''
+            if stamp:
+                summary['last_date'] = stamp
+        except Exception:
+            pass
+        return summary
+
     def _extract_metrics(self, strategy, total_return_pct, price_frame=None) -> Dict[str, Any]:
         """Extract performance metrics matching BacktestResultMetrics schema.
         
