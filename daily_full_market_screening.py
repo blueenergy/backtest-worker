@@ -11,8 +11,11 @@ Key behavior:
 - Data: daily bars via data-access-lib (StockPriceDataAccess, minute=False)
 - Engine: SimpleBacktestRunner (Backtrader under the hood)
 - Strategy: default `hidden_dragon`, but can be overridden via CLI
-- Output: Mongo collection `strategy_stock_pool` with one document per
-  (date, strategy, symbol)
+- Output: Mongo collection `strategy_stock_pool_v2` with one document per
+  (signal_date, strategy, preset, symbol).  ``date`` is the decision bar T
+  (signal generated after close); entry is the next trading day T+1 open;
+  ``prior_*`` metrics come from a backtest window ending before T and are
+  frozen forever; tracking fields are updated by the outcome updater.
 
 Usage (example):
     cd backtest-worker
@@ -31,13 +34,25 @@ import argparse
 import logging
 import os
 from datetime import datetime, timedelta
-from typing import List
+from typing import Any, Dict, List
 
 from stock_data_access import StockPriceDataAccess, get_trading_dates
 from stock_data_access.mongo_context import get_db as get_data_db
 
 from worker.simple_backtest_runner import SimpleBacktestRunner
 from worker.signal_metrics import compute_signal_returns
+from worker.pool_tracking import (
+    ENTRY_PENDING,
+    FORWARD_HORIZONS,
+    POOL_COLLECTION_V2,
+    SIGNAL_PENDING,
+    SNAPSHOT_VERSION,
+    bars_by_date_from_frame,
+    build_tracking_update,
+    next_trading_day,
+    prior_window,
+    yyyymmdd,
+)
 from quant_strategies.strategies import STRATEGY_MAP
 
 
@@ -109,8 +124,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sync-all",
         action="store_true",
-        help="If set, sync all BUY signals found in the backtest period to Mongo. "
-             "If False (default), only sync signals from the latest day.",
+        help="Deprecated (kept for CLI compatibility). Historical signal backfill "
+             "now lives in scripts/backfill_pool_snapshots.py.",
     )
 
     parser.add_argument(
@@ -186,20 +201,17 @@ def _get_results_db():
 
 
 def _ensure_indexes(db) -> None:
-    """Idempotent index creation for the screening write targets.
-
-    Plan B writes every BUY signal (the pool grows from hundreds to tens of
-    thousands of docs) and neither collection had indexes beyond ``_id``.
-    Index creation failures must never block screening (e.g. read-only DB).
-    """
+    """Idempotent index creation for the screening write targets."""
     log = logging.getLogger("daily_full_market_screening")
     try:
-        pool = db["strategy_stock_pool"]
+        pool = db[POOL_COLLECTION_V2]
         pool.create_index([("date", 1), ("strategy", 1), ("preset", 1)])
         pool.create_index([("preset", 1), ("date", -1)])
+        pool.create_index([("symbol", 1), ("strategy", 1), ("preset", 1), ("date", 1)])
+        pool.create_index([("strategy", 1), ("preset", 1), ("entry_date", 1)])
         hist = db["strategy_trade_history"]
         hist.create_index([("symbol", 1), ("strategy", 1), ("preset", 1), ("datetime", 1)])
-        log.info("Ensured screening indexes on strategy_stock_pool / strategy_trade_history")
+        log.info("Ensured screening indexes on %s / strategy_trade_history", POOL_COLLECTION_V2)
     except Exception as e:  # noqa: BLE001
         log.warning("Index creation skipped (continuing anyway): %s", e)
 
@@ -261,6 +273,155 @@ def _load_universe_symbols(
     return symbols
 
 
+def _prior_metrics_from_result(metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a backtest metrics dict into frozen prior_* fields."""
+    metrics = metrics or {}
+    return {
+        "prior_return": float(metrics.get("total_return", 0) or 0),
+        "prior_win_rate": float(metrics.get("win_rate", 0) or 0),
+        "prior_total_trades": int(metrics.get("total_trades", 0) or 0),
+        "prior_sharpe_ratio": float(metrics.get("sharpe_ratio", 0) or 0),
+        "prior_max_drawdown": float(metrics.get("max_drawdown", 0) or 0),
+        "prior_calmar_ratio": float(metrics.get("calmar_ratio", 0) or 0),
+    }
+
+
+def _qualification_reasons(args: argparse.Namespace, prior: Dict[str, Any]) -> List[str]:
+    reasons: List[str] = []
+    trades = prior.get("prior_total_trades", 0)
+    win_rate = prior.get("prior_win_rate", 0)
+    total_return = prior.get("prior_return", 0)
+    if trades < args.min_trades:
+        reasons.append(f"trades={trades}<{args.min_trades}")
+    if args.min_win_rate > 0 and win_rate < args.min_win_rate:
+        reasons.append(f"win_rate={win_rate:.1%}<{args.min_win_rate:.1%}")
+    if args.min_return is not None and total_return < args.min_return:
+        reasons.append(f"return={total_return:.2%}<{args.min_return:.2%}")
+    return reasons
+
+
+def _empty_prior_metrics() -> Dict[str, Any]:
+    return _prior_metrics_from_result({})
+
+
+def _run_prior_backtest(
+    runner,
+    *,
+    symbol: str,
+    strategy_class: type,
+    strategy_params,
+    signal_date: str,
+    days_back: int,
+    initial_cash: float,
+    log,
+) -> tuple[Dict[str, Any], str, str]:
+    """As-of metrics known at signal time: window ends before signal_date."""
+    start, end = prior_window(signal_date, days_back)
+    if not start or not end:
+        return _empty_prior_metrics(), start, end
+    try:
+        result = runner.run_backtest(
+            symbol=symbol,
+            strategy_class=strategy_class,
+            strategy_params=strategy_params,
+            start_date=start,
+            end_date=end,
+            initial_cash=initial_cash,
+        )
+        return _prior_metrics_from_result(result.get("metrics") or {}), start, end
+    except Exception as e:  # noqa: BLE001
+        log.warning(
+            "Prior-window backtest failed for %s (%s..%s): %s; using zero prior metrics",
+            symbol, start, end, e,
+        )
+        return _empty_prior_metrics(), start, end
+
+
+def _snapshot_doc(
+    *,
+    signal_date: str,
+    entry_date: str,
+    strategy_key: str,
+    preset: str,
+    symbol: str,
+    stock_name: str,
+    params_used: Dict[str, Any],
+    signal_close,
+    prior: Dict[str, Any],
+    prior_start: str,
+    prior_end: str,
+    qualified: bool,
+) -> Dict[str, Any]:
+    now = datetime.utcnow()
+    return {
+        "snapshot_version": SNAPSHOT_VERSION,
+        "date": signal_date,
+        "signal_date": signal_date,
+        "strategy": strategy_key,
+        "preset": preset,
+        "symbol": symbol,
+        "name": stock_name,
+        "industry": "",
+        "params_used": params_used,
+        "action": "BUY",
+        "signal_close": float(signal_close) if signal_close is not None else None,
+        "entry_date": entry_date,
+        "prior_return": prior["prior_return"],
+        "prior_win_rate": prior["prior_win_rate"],
+        "prior_total_trades": prior["prior_total_trades"],
+        "prior_sharpe_ratio": prior["prior_sharpe_ratio"],
+        "prior_max_drawdown": prior["prior_max_drawdown"],
+        "prior_calmar_ratio": prior["prior_calmar_ratio"],
+        "prior_window_start": prior_start,
+        "prior_window_end": prior_end,
+        "metrics_scope": "prior_to_signal",
+        "qualified": bool(qualified),
+        # Initial tracking state; updated later by the outcome updater only.
+        "entry_status": ENTRY_PENDING,
+        "entry_price": None,
+        "entry_quantity": 0,
+        "signal_status": SIGNAL_PENDING,
+        "signal_exit_date": None,
+        "signal_exit_price": None,
+        "signal_return": None,
+        "signal_return_net": None,
+        "forward_returns": {str(h): None for h in FORWARD_HORIZONS},
+        "tracked_at": None,
+        "last_price_date": None,
+        "tracking_complete": False,
+        "created_at": now,
+    }
+
+
+def _trade_doc(
+    *,
+    date_part: str,
+    strategy_key: str,
+    preset: str,
+    sym: str,
+    stock_name: str,
+    params_used: Dict[str, Any],
+    action: str,
+    trade: Dict[str, Any],
+    dt_str: str,
+) -> Dict[str, Any]:
+    return {
+        "date": date_part,
+        "strategy": strategy_key,
+        "preset": preset,
+        "symbol": sym,
+        "name": stock_name,
+        "params_used": params_used,
+        "action": action.upper(),
+        "price": trade.get("price"),
+        "quantity": trade.get("quantity", 0),
+        "datetime": dt_str,
+        "pnl": trade.get("pnl", 0),
+        "cumulative_pnl": trade.get("cumulative_pnl", 0),
+        "created_at": datetime.utcnow(),
+    }
+
+
 def main() -> None:
     args = _parse_args()
     _init_logging(args.log_level)
@@ -268,6 +429,7 @@ def main() -> None:
 
     strategy_key: str = args.strategy_key
     preset_name: str = args.preset
+    preset = preset_name or "default"
     days_back: int = args.days_back
     initial_cash: float = args.initial_cash
     limit_symbols: int = args.limit_symbols
@@ -278,8 +440,7 @@ def main() -> None:
         raise SystemExit(f"Unknown strategy-key '{strategy_key}'. Available: {list(STRATEGY_MAP.keys())}")
 
     strategy_class = STRATEGY_MAP[strategy_key]
-    
-    # Load preset parameters if specified
+
     strategy_params = None
     if preset_name:
         try:
@@ -288,22 +449,19 @@ def main() -> None:
             log.info("Using preset: %s", preset_name)
         except Exception as e:
             log.warning("Failed to load preset '%s': %s. Using default parameters.", preset_name, e)
-    
-    sync_all: bool = args.sync_all
-    log.info("Starting daily full-market screening | strategy=%s preset=%s days_back=%d sync_all=%s initial_cash=%.2f",
-             strategy_key, preset_name or "default", days_back, sync_all, initial_cash)
+
+    log.info(
+        "Starting daily screening | strategy=%s preset=%s days_back=%d initial_cash=%.2f mode=v2",
+        strategy_key, preset, days_back, initial_cash,
+    )
 
     start_date, end_date = _get_date_range(days_back)
     log.info("Backtest window: %s -> %s", start_date, end_date)
 
-    # 1) Load universe symbols via data-access-lib
     loader = StockPriceDataAccess(minute=False)
     data_db = get_data_db()
     symbols = _load_universe_symbols(
-        loader,
-        data_db,
-        limit=limit_symbols,
-        index_code=universe_index,
+        loader, data_db, limit=limit_symbols, index_code=universe_index,
     )
     if not symbols:
         if universe_index:
@@ -315,25 +473,22 @@ def main() -> None:
     universe_label = f"index={universe_index}" if universe_index else "all stocks"
     log.info(
         "Universe size: %d symbols | %s%s",
-        len(symbols),
-        universe_label,
+        len(symbols), universe_label,
         " (limited)" if limit_symbols and limit_symbols > 0 else "",
     )
 
-    # 2) Prepare backtest runner and Mongo collection
     runner = SimpleBacktestRunner()
     results_db = _get_results_db()
     _ensure_indexes(results_db)
-    pool_coll = results_db["strategy_stock_pool"]
+    pool_coll = results_db[POOL_COLLECTION_V2]
+    trade_history_coll = results_db["strategy_trade_history"]
 
     total = 0
-    candidates = 0            # end-date BUY signals written to the pool
-    qualified_candidates = 0  # subset of candidates with qualified=True
+    candidates = 0
+    qualified_candidates = 0
+    tracked_updates = 0
     skipped_no_data = 0
     errors = 0
-
-    # For end_date comparison
-    end_date_str = end_date  # YYYYMMDD
 
     for sym in symbols:
         total += 1
@@ -349,7 +504,6 @@ def main() -> None:
                 initial_cash=initial_cash,
             )
         except ValueError as e:
-            # Common case: "No data found" or insufficient data
             msg = str(e)
             if "No data found" in msg:
                 skipped_no_data += 1
@@ -363,143 +517,132 @@ def main() -> None:
             errors += 1
             continue
 
+        # Save the main-run price frame before any prior-window backtest
+        # overwrites runner._last_price_frame.
+        price_frame = getattr(runner, "_last_price_frame", None)
+
         trades = results.get("trades", []) or []
-        if not trades:
+        pending_orders = results.get("pending_orders", []) or []
+        pending_buys = [o for o in pending_orders if str(o.get("action") or "").lower() == "buy"]
+        if not trades and not pending_buys:
             continue
 
-        # Extract historical performance metrics
-        metrics = results.get("metrics", {})
-        hist_win_rate = metrics.get("win_rate", 0)
-        hist_total_trades = metrics.get("total_trades", 0)
-        hist_return = metrics.get("total_return", 0)
-
-        # Plan B: the performance thresholds only compute a qualified flag —
-        # they NEVER block pool/trade-history writes. Fresh signals from stocks
-        # with few closed trades must still reach the pool.
-        reasons = []
-        if hist_total_trades < args.min_trades:
-            reasons.append(f"trades={hist_total_trades}<{args.min_trades}")
-        if args.min_win_rate > 0 and hist_win_rate < args.min_win_rate:
-            reasons.append(f"win_rate={hist_win_rate:.1%}<{args.min_win_rate:.1%}")
-        if args.min_return is not None and hist_return < args.min_return:
-            reasons.append(f"return={hist_return:.2%}<{args.min_return:.2%}")
-        qualified = not reasons
-
-        # Lookup name once for all records
         name_map = loader.fetch_names([sym])
         stock_name = name_map.get(sym, "")
 
-        # Save ALL trades (buy + sell) for K-line chart display
-        all_trades = results.get("trades", []) or []
         signal_stats = compute_signal_returns(
-            all_trades,
+            trades,
             last_close=results.get("last_close"),
             last_date=results.get("last_date") or end_date,
             by_quantity=True,
         )
-        has_buy = False
-        for trade_index, tr in enumerate(all_trades):
-            dt_str = tr.get("datetime")  # 'YYYY-MM-DD HH:MM:SS'
-            action = (tr.get("action") or "").lower()
-            if not dt_str or not isinstance(dt_str, str):
-                continue
 
-            date_part = dt_str.split(" ", 1)[0].replace("-", "")  # YYYYMMDD
-
-            # Save ALL BUY signals to strategy_stock_pool (not just today)
-            # This allows users to browse historical buy signals in the frontend
-            is_buy_signal = (action == "buy")
-
-            # Always save to trade history collection
-            trade_doc = {
-                "date": date_part,
-                "strategy": strategy_key,
-                "preset": preset_name or "default",
-                "symbol": sym,
-                "name": stock_name,
-                "params_used": params_used,
-                "action": action.upper(),  # BUY or SELL
-                "price": tr.get("price"),
-                "quantity": tr.get("quantity", 0),
-                "datetime": dt_str,
-                "pnl": tr.get("pnl", 0),
-                "cumulative_pnl": tr.get("cumulative_pnl", 0),
-                "created_at": datetime.utcnow(),
-                # Historical metrics (same for all trades of this symbol)
-                "hist_win_rate": hist_win_rate,
-                "hist_total_trades": hist_total_trades,
-                "hist_return": hist_return,
-                "hist_sharpe_ratio": metrics.get("sharpe_ratio", 0),
-                "hist_max_drawdown": metrics.get("max_drawdown", 0),
-                "qualified": qualified,
-            }
-
-            if not dry_run:
-                # Save to trade history collection
-                trade_history_coll = results_db["strategy_trade_history"]
+        # 1) Trade history for chart/backtest modal (no hist_* overwrite).
+        if not dry_run:
+            for tr in trades:
+                dt_str = tr.get("datetime")
+                action = (tr.get("action") or "").lower()
+                if not dt_str or not isinstance(dt_str, str):
+                    continue
+                date_part = dt_str.split(" ", 1)[0].replace("-", "")
+                if len(date_part) != 8 or not date_part.isdigit():
+                    continue
+                trade_doc = _trade_doc(
+                    date_part=date_part,
+                    strategy_key=strategy_key,
+                    preset=preset,
+                    sym=sym,
+                    stock_name=stock_name,
+                    params_used=params_used,
+                    action=action,
+                    trade=tr,
+                    dt_str=dt_str,
+                )
                 trade_history_coll.update_one(
-                    {"date": date_part, "strategy": strategy_key, "preset": preset_name or "default",
+                    {"date": date_part, "strategy": strategy_key, "preset": preset,
                      "symbol": sym, "datetime": dt_str},
                     {"$set": trade_doc},
                     upsert=True,
                 )
 
-            # If it's a BUY signal, save to stock pool (for frontend selection list)
-            if is_buy_signal:
-                has_buy = True
-                # Only count signals from the latest date for statistics
-                if date_part == end_date_str:
-                    candidates += 1
-                    if qualified:
-                        qualified_candidates += 1
-                    log.info("[CANDIDATE] %s has BUY signal on %s (today)", sym, date_part)
-                else:
-                    log.debug("[HISTORICAL] %s had BUY signal on %s", sym, date_part)
-
-                if not dry_run:
-                    pool_doc = {
-                        "date": date_part,
-                        "strategy": strategy_key,
-                        "preset": preset_name or "default",
-                        "symbol": sym,
-                        "name": stock_name,
-                        "params_used": params_used,
-                        "action": "BUY",
-                        "price": tr.get("price"),
-                        "last_datetime": dt_str,
-                        "created_at": datetime.utcnow(),
-                        # Historical performance metrics
-                        "hist_win_rate": hist_win_rate,
-                        "hist_total_trades": hist_total_trades,
-                        "hist_return": hist_return,
-                        "hist_sharpe_ratio": metrics.get("sharpe_ratio", 0),
-                        "hist_max_drawdown": metrics.get("max_drawdown", 0),
-                        "qualified": qualified,
-                        **(signal_stats[trade_index] or {}),
-                    }
-
-                    pool_coll.update_one(
-                        {"date": date_part, "strategy": strategy_key, "preset": preset_name or "default", "symbol": sym},
-                        {"$set": pool_doc},
-                        upsert=True,
-                    )
-
-        if has_buy:
+        # 2) New pending BUY intents on the final bar -> frozen v2 snapshot.
+        for order in pending_buys:
+            signal_date = yyyymmdd(order.get("signal_date")) or yyyymmdd(results.get("last_date")) or end_date
+            entry_date = next_trading_day(signal_date)
+            prior, prior_start, prior_end = _run_prior_backtest(
+                runner,
+                symbol=sym,
+                strategy_class=strategy_class,
+                strategy_params=strategy_params,
+                signal_date=signal_date,
+                days_back=days_back,
+                initial_cash=initial_cash,
+                log=log,
+            )
+            reasons = _qualification_reasons(args, prior)
+            qualified = not reasons
+            doc = _snapshot_doc(
+                signal_date=signal_date,
+                entry_date=entry_date,
+                strategy_key=strategy_key,
+                preset=preset,
+                symbol=sym,
+                stock_name=stock_name,
+                params_used=params_used,
+                signal_close=order.get("signal_price"),
+                prior=prior,
+                prior_start=prior_start,
+                prior_end=prior_end,
+                qualified=qualified,
+            )
+            if signal_date == end_date:
+                candidates += 1
+                if qualified:
+                    qualified_candidates += 1
+                log.info("[CANDIDATE] %s pending BUY on signal_date=%s entry_date=%s", sym, signal_date, entry_date)
+            if not dry_run:
+                pool_coll.update_one(
+                    {"date": signal_date, "strategy": strategy_key, "preset": preset, "symbol": sym},
+                    {"$setOnInsert": doc},
+                    upsert=True,
+                )
             if qualified:
                 log.info("[QUALIFIED] %s: win_rate=%.1f%%, trades=%d, return=%.2f%%",
-                         sym, hist_win_rate * 100, hist_total_trades, hist_return * 100)
+                         sym, prior["prior_win_rate"] * 100, prior["prior_total_trades"], prior["prior_return"] * 100)
             else:
-                log.info("[NOT_QUALIFIED] %s written to pool (marked qualified=false): %s",
-                         sym, "; ".join(reasons))
+                log.info("[NOT_QUALIFIED] %s prior_window: %s", sym, "; ".join(reasons))
+
+        # 3) Outcome tracking for existing v2 docs of this symbol.
+        if not dry_run:
+            docs = list(pool_coll.find({
+                "strategy": strategy_key,
+                "preset": preset,
+                "symbol": sym,
+                "snapshot_version": SNAPSHOT_VERSION,
+            }))
+            if docs:
+                bars = bars_by_date_from_frame(price_frame)
+                for doc in docs:
+                    update = build_tracking_update(
+                        doc,
+                        trades=trades,
+                        signal_stats=signal_stats,
+                        bars_by_date=bars,
+                        last_close=results.get("last_close"),
+                        last_date=results.get("last_date") or end_date,
+                    )
+                    if update:
+                        pool_coll.update_one(
+                            {"date": doc.get("date"), "strategy": strategy_key, "preset": preset, "symbol": sym},
+                            {"$set": update},
+                        )
+                        tracked_updates += 1
 
     log.info(
-        "Screening done. symbols=%d candidates=%d qualified=%d not_qualified=%d skipped_no_data=%d errors=%d",
-        total,
-        candidates,
-        qualified_candidates,
-        candidates - qualified_candidates,
-        skipped_no_data,
-        errors,
+        "Screening done. symbols=%d candidates=%d qualified=%d not_qualified=%d "
+        "tracked_updates=%d skipped_no_data=%d errors=%d",
+        total, candidates, qualified_candidates, candidates - qualified_candidates,
+        tracked_updates, skipped_no_data, errors,
     )
 
 

@@ -575,8 +575,52 @@ class SimpleBacktestRunner:
         last_bar = self._last_bar_summary(price_frame)
         if last_bar:
             results.update(last_bar)
+        results['pending_orders'] = self._extract_pending_orders(cerebro, last_bar)
 
         return results
+
+    @staticmethod
+    def _extract_pending_orders(cerebro, last_bar: Optional[Dict[str, Any]]) -> list:
+        """Orders submitted on the final bar and still unfilled at end of run.
+
+        A strategy ``next()`` on the last bar can submit a market order that
+        would fill at the next bar's open.  The screening job turns those
+        pending BUY intents into next-day executable pool signals.
+        """
+        pending_statuses = {
+            getattr(bt.Order, "Created", 0),
+            getattr(bt.Order, "Submitted", 1),
+            getattr(bt.Order, "Accepted", 2),
+            getattr(bt.Order, "Partial", 3),
+        }
+        raw_orders = getattr(cerebro.broker, "orders", None)
+        if isinstance(raw_orders, dict):
+            broker_orders = list(raw_orders.values())
+        elif isinstance(raw_orders, (list, tuple)):
+            broker_orders = raw_orders
+        else:
+            try:
+                broker_orders = list(raw_orders) if raw_orders is not None else []
+            except TypeError:
+                broker_orders = []
+        out = []
+        for order in broker_orders:
+            status = getattr(order, "status", None)
+            if status not in pending_statuses:
+                continue
+            size = getattr(order, "size", None)
+            try:
+                quantity = abs(int(size)) if size is not None else 0
+            except (TypeError, ValueError):
+                quantity = 0
+            out.append({
+                "action": "buy" if order.isbuy() else "sell",
+                "quantity": quantity,
+                "signal_date": (last_bar or {}).get("last_date"),
+                "signal_price": (last_bar or {}).get("last_close"),
+                "order_ref": getattr(order, "ref", None),
+            })
+        return out
 
     @staticmethod
     def _last_bar_summary(price_frame) -> Dict[str, Any]:

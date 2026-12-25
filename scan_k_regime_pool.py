@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Scan five Shenwan L1 industries into the strategy stock pool.
 
-Writes the same Mongo collections as daily_full_market_screening.py
-(strategy_stock_pool / strategy_trade_history / strategy_template) under
-strategy_key ``k_regime``. Buy and sell both come from
-k_slow_anchor_with_vol_and_atr — not from hidden_dragon / turtle / single_yang.
+Writes frozen snapshots into `strategy_stock_pool_v2` and trade history into
+`strategy_trade_history` under strategy_key ``k_regime``.  Buy and sell both
+come from k_slow_anchor_with_vol_and_atr — decision at T close, execution at
+T+1 open.
 
 Example:
     python tools/scan_k_regime_pool.py --dry-run --limit-symbols 20
@@ -34,13 +34,18 @@ from worker.k_regime_pool import (  # noqa: E402
     K_REGIME_SW_L1_CODES,
     MIN_BARS,
     STRATEGY_KEY,
-    build_trade_docs,
+    bars_map_from_rows,
+    build_history_docs,
+    build_pool_snapshots,
     evaluate_bars,
+    recent_bars_by_date,
     select_universe,
     shift_calendar,
     strategy_template_doc,
+    tracking_update_for_signal,
     yyyymmdd,
 )
+from worker.pool_tracking import POOL_COLLECTION_V2, SNAPSHOT_VERSION  # noqa: E402
 from stock_data_access.regime import (  # noqa: E402
     CONFIRM_DAYS_DEFAULT,
     EXIT_CONFIRM_DAYS_DEFAULT,
@@ -167,6 +172,7 @@ def _evaluate_symbol(job: Dict[str, Any]) -> Dict[str, Any] | None:
                 "high": 1,
                 "low": 1,
                 "close": 1,
+                "pre_close": 1,
                 "vol": 1,
                 "volume": 1,
             },
@@ -190,14 +196,36 @@ def _evaluate_symbol(job: Dict[str, Any]) -> Dict[str, Any] | None:
     evaluation["symbol"] = job["symbol"]
     evaluation["name"] = job["name"]
     evaluation["industry"] = job["industry"]
+    evaluation["recent_bars_by_date"] = recent_bars_by_date(
+        rows,
+        evaluation.get("last_date") or job["end_date"],
+        days=120,
+    )
+    evaluation["signal_docs"] = build_pool_snapshots(
+        symbol=job["symbol"],
+        name=job["name"],
+        industry=job["industry"],
+        preset=job["preset"],
+        params=job["params"],
+        evaluation=evaluation,
+        rows=rows,
+        pool_start=job["pool_start"],
+        bars_by_date=bars_map_from_rows(rows),
+    )
     return evaluation
 
 
-def _upsert_docs(coll, docs: List[Dict[str, Any]], keys: Tuple[str, ...]) -> int:
+def _upsert_docs(coll, docs: List[Dict[str, Any]], keys: Tuple[str, ...], *, insert_only: bool = False) -> int:
     written = 0
     now = datetime.utcnow()
     for doc in docs:
         filt = {key: doc[key] for key in keys}
+        if insert_only:
+            payload = dict(doc)
+            payload.setdefault("created_at", now)
+            coll.update_one(filt, {"$setOnInsert": payload}, upsert=True)
+            written += 1
+            continue
         payload = dict(doc)
         payload["created_at"] = now
         coll.update_one(filt, {"$set": payload}, upsert=True)
@@ -251,6 +279,9 @@ def main() -> int:
             "min_bars": args.min_bars,
             "adjust": args.adjust,
             "regime_rule": args.regime_rule,
+            "pool_start": pool_start,
+            "preset": DEFAULT_PRESET,
+            "params": params,
         }
         for item in universe
     ]
@@ -294,12 +325,19 @@ def main() -> int:
     buy_days = 0
     history_n = 0
     pool_n = 0
+    tracked_updates = 0
     finance = db.db
     trade_coll = finance["strategy_trade_history"]
-    pool_coll = finance["strategy_stock_pool"]
+    pool_coll = finance[POOL_COLLECTION_V2]
     tpl_coll = finance["strategy_template"]
 
     if not args.dry_run:
+        try:
+            pool_coll.create_index([("date", 1), ("strategy", 1), ("preset", 1)])
+            pool_coll.create_index([("symbol", 1), ("strategy", 1), ("preset", 1), ("date", 1)])
+            pool_coll.create_index([("preset", 1), ("date", -1)])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Index creation skipped: %s", exc)
         tpl_coll.update_one(
             {"strategy": STRATEGY_KEY, "preset": DEFAULT_PRESET},
             {"$set": strategy_template_doc(DEFAULT_PRESET)},
@@ -308,22 +346,23 @@ def main() -> int:
 
     latest_buys: List[str] = []
     for evaluation in results:
-        history, pool = build_trade_docs(
+        history = build_history_docs(
             symbol=evaluation["symbol"],
             name=evaluation["name"],
             industry=evaluation["industry"],
             preset=DEFAULT_PRESET,
             params=params,
             evaluation=evaluation,
-            pool_start=pool_start,
         )
+        signals = list(evaluation.get("signal_docs") or [])
         history_n += len(history)
-        pool_n += len(pool)
-        buy_days += sum(1 for doc in pool if doc["date"] == end_date)
-        if pool:
+        pool_n += len(signals)
+        buy_days += sum(1 for doc in signals if doc["date"] == end_date)
+        if signals:
+            last_signal = signals[-1]
             latest_buys.append(
                 f"{evaluation['symbol']} {evaluation['name']} {evaluation['industry']} "
-                f"last_buy={pool[-1]['date']} wr={evaluation['metrics']['hist_win_rate']:.1%}"
+                f"last_buy={last_signal['date']} prior_wr={last_signal['prior_win_rate']:.1%}"
             )
         if args.dry_run:
             continue
@@ -334,15 +373,45 @@ def main() -> int:
         )
         _upsert_docs(
             pool_coll,
-            pool,
+            signals,
             ("date", "strategy", "preset", "symbol"),
+            insert_only=True,
         )
+        docs = list(
+            pool_coll.find(
+                {
+                    "strategy": STRATEGY_KEY,
+                    "preset": DEFAULT_PRESET,
+                    "symbol": evaluation["symbol"],
+                    "snapshot_version": SNAPSHOT_VERSION,
+                }
+            )
+        )
+        bars = evaluation.get("recent_bars_by_date") or {}
+        last_date = evaluation.get("last_date") or end_date
+        for doc in docs:
+            update = tracking_update_for_signal(
+                doc,
+                trades=evaluation.get("trades") or [],
+                bars_by_date=bars,
+                last_close=evaluation.get("last_close"),
+                last_date=last_date,
+            )
+            if update:
+                pool_coll.update_one(
+                    {"date": doc.get("date"), "strategy": STRATEGY_KEY,
+                     "preset": DEFAULT_PRESET, "symbol": evaluation["symbol"]},
+                    {"$set": update},
+                )
+                tracked_updates += 1
 
     log.info(
-        "Done. scanned=%d wrote_history=%d wrote_pool=%d skipped=%d errors=%d buys_on_end=%d",
+        "Done. scanned=%d wrote_history=%d wrote_pool=%d tracked_updates=%d "
+        "skipped=%d errors=%d buys_on_end=%d",
         len(results),
         history_n,
         pool_n,
+        tracked_updates,
         skipped,
         errors,
         buy_days,

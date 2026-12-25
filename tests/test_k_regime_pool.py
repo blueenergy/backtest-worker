@@ -6,13 +6,31 @@ import pytest
 from worker.k_regime_pool import (
     DEFAULT_PRESET,
     STRATEGY_KEY,
-    build_trade_docs,
+    bars_map_from_rows,
+    build_history_docs,
+    build_pool_snapshots,
     compute_path_metrics,
     evaluate_bars,
     is_st_name,
+    prior_metrics_for_signal,
+    recent_bars_by_date,
+    reconstruct_schedule,
     select_universe,
+    tracking_update_for_signal,
     trades_from_schedule,
 )
+from worker.pool_tracking import (
+    ENTRY_FILLED,
+    ENTRY_PENDING,
+    SIGNAL_CLOSED,
+    SIGNAL_PENDING,
+    SNAPSHOT_VERSION,
+)
+
+
+@pytest.fixture(autouse=True)
+def no_mongo_calendar(monkeypatch):
+    monkeypatch.setattr("worker.pool_tracking._trading_dates", lambda start, end: [])
 
 
 def _rows(start: str, closes, *, vol=1_000_000.0, high_pad=0.01, low_pad=0.01):
@@ -27,10 +45,35 @@ def _rows(start: str, closes, *, vol=1_000_000.0, high_pad=0.01, low_pad=0.01):
                 "high": close * (1.0 + high_pad),
                 "low": close * (1.0 - low_pad),
                 "close": close,
+                "pre_close": closes[idx - 1] if idx else close,
                 "vol": vol,
                 "volume": vol,
             }
         )
+    return rows
+
+
+def _weekday_rows(start: str, closes, opens=None):
+    dt = datetime.strptime(start, "%Y%m%d")
+    rows = []
+    idx = 0
+    while len(rows) < len(closes):
+        if dt.weekday() < 5:
+            close = closes[len(rows)]
+            stamp = dt.strftime("%Y%m%d")
+            rows.append(
+                {
+                    "trade_date": stamp,
+                    "open": (opens or {}).get(stamp, close),
+                    "high": close * 1.01,
+                    "low": close * 0.99,
+                    "close": close,
+                    "pre_close": closes[len(rows) - 1] if rows else close,
+                    "vol": 1_000_000.0,
+                    "volume": 1_000_000.0,
+                }
+            )
+        dt += timedelta(days=1)
     return rows
 
 
@@ -74,6 +117,22 @@ def test_initial_invest_is_not_a_buy():
     trades = trades_from_schedule(schedule, {"20240101": 10.0, "20240102": 11.0, "20240103": 9.0})
     assert [item["action"] for item in trades] == ["SELL"]
     assert trades[0]["date"] == "20240103"
+
+
+def test_reconstruct_schedule_round_trips_flip_trades():
+    dates = ["20240101", "20240102", "20240103", "20240104", "20240105"]
+    closes = {"20240101": 10.0, "20240102": 10.0, "20240103": 11.0, "20240104": 12.0, "20240105": 12.5}
+    schedule = [
+        {"score_date": "20240101", "action": "cash"},
+        {"score_date": "20240102", "action": "cash"},
+        {"score_date": "20240103", "action": "invest"},
+        {"score_date": "20240104", "action": "invest"},
+        {"score_date": "20240105", "action": "cash"},
+    ]
+    trades = trades_from_schedule(schedule, closes)
+    rows = [{"trade_date": d, "close": closes[d]} for d in dates]
+    rebuilt = reconstruct_schedule(rows, trades)
+    assert [item["action"] for item in rebuilt] == ["cash", "cash", "invest", "invest", "cash"]
 
 
 def test_select_universe_keeps_five_l1_and_drops_st():
@@ -145,9 +204,34 @@ def test_evaluate_bars_returns_none_when_history_is_short():
     assert evaluate_bars(rows, min_bars=250) is None
 
 
-def test_build_trade_docs_pool_is_buy_only_and_honors_lookback():
+def _sample_schedule_trades():
+    rows = _weekday_rows("20260105", [10.0, 10.2, 10.1, 10.5, 11.0])
+    closes = {row["trade_date"]: row["close"] for row in rows}
+    schedule = [
+        {"score_date": "20260105", "action": "cash"},
+        {"score_date": "20260106", "action": "invest"},
+        {"score_date": "20260107", "action": "invest"},
+        {"score_date": "20260108", "action": "cash"},
+        {"score_date": "20260109", "action": "invest"},
+    ]
+    trades = trades_from_schedule(schedule, closes)
+    return rows, trades
+
+
+def test_prior_metrics_for_signal_only_uses_bars_before_signal_date():
+    rows, trades = _sample_schedule_trades()
+    prior, start, end = prior_metrics_for_signal(rows, trades, "20260109")
+    assert start == "20260105"
+    assert end == "20260108"
+    assert prior["prior_total_trades"] == 1
+    assert prior["prior_win_rate"] == 1.0
+    assert prior["prior_return"] > 0
+
+
+def test_build_pool_snapshots_is_buy_only_and_uses_t_plus_one_entry():
+    rows, trades = _sample_schedule_trades()
     evaluation = {
-        "last_label": "bull",
+        "trades": trades,
         "metrics": {
             "hist_win_rate": 0.5,
             "hist_total_trades": 2,
@@ -156,56 +240,114 @@ def test_build_trade_docs_pool_is_buy_only_and_honors_lookback():
             "hist_max_drawdown": -0.2,
             "hist_calmar_ratio": 0.4,
         },
-        "trades": [
-            {"date": "20240103", "action": "BUY", "price": 10.0, "pnl": 0, "cumulative_pnl": 0},
-            {"date": "20240120", "action": "SELL", "price": 11.0, "pnl": 0.1, "cumulative_pnl": 0.1},
-            {"date": "20240210", "action": "BUY", "price": 12.0, "pnl": 0, "cumulative_pnl": 0.1},
-        ],
     }
-    history, pool = build_trade_docs(
+    snaps = build_pool_snapshots(
         symbol="300750.SZ",
         name="宁德时代",
         industry="电力设备",
         preset=DEFAULT_PRESET,
         params={"regime_rule": "k_slow_anchor_with_vol_and_atr"},
         evaluation=evaluation,
-        pool_start="20240201",
+        rows=rows,
+        pool_start="20260109",
     )
-    assert {doc["action"] for doc in history} == {"BUY", "SELL"}
-    assert all(doc["strategy"] == STRATEGY_KEY for doc in history)
-    assert [doc["date"] for doc in pool] == ["20240210"]
-    assert pool[0]["industry"] == "电力设备"
-    assert pool[0]["hist_calmar_ratio"] == 0.4
+    assert len(snaps) == 1
+    doc = snaps[0]
+    assert doc["snapshot_version"] == SNAPSHOT_VERSION
+    assert doc["date"] == "20260109"
+    assert doc["signal_date"] == "20260109"
+    assert doc["entry_date"] == "20260112"  # next Monday
+    assert doc["signal_close"] == 11.0
+    assert doc["action"] == "BUY"
+    assert doc["strategy"] == STRATEGY_KEY
+    assert doc["industry"] == "电力设备"
+    assert doc["prior_window_end"] == "20260108"
+    assert doc["prior_total_trades"] == 1
+    assert doc["entry_status"] == ENTRY_PENDING
+    assert doc["signal_status"] == SIGNAL_PENDING
+    # No post-signal hist fields are stored on v2 snapshots.
+    assert "hist_return" not in doc
+    assert doc["signal_return"] is None
 
 
-def test_build_trade_docs_attaches_signal_returns():
+def test_build_history_docs_keeps_trade_history_for_chart_and_modal():
+    rows, trades = _sample_schedule_trades()
     evaluation = {
-        "last_label": "bull",
-        "last_close": 14.0,
-        "last_date": "20240220",
-        "metrics": {"hist_return": 0.1},
-        "trades": [
-            {"date": "20240103", "action": "BUY", "price": 10.0, "pnl": 0, "cumulative_pnl": 0},
-            {"date": "20240120", "action": "SELL", "price": 12.0, "pnl": 0.2, "cumulative_pnl": 0.2},
-            {"date": "20240210", "action": "BUY", "price": 12.5, "pnl": 0, "cumulative_pnl": 0.2},
-        ],
+        "metrics": {
+            "hist_win_rate": 0.5,
+            "hist_total_trades": 2,
+            "hist_return": 0.1,
+            "hist_sharpe_ratio": 0.8,
+            "hist_max_drawdown": -0.2,
+            "hist_calmar_ratio": 0.4,
+        },
+        "trades": trades,
     }
-    _, pool = build_trade_docs(
+    history = build_history_docs(
         symbol="300750.SZ",
         name="宁德时代",
         industry="电力设备",
         preset=DEFAULT_PRESET,
-        params={},
+        params={"regime_rule": "k_slow_anchor_with_vol_and_atr"},
         evaluation=evaluation,
-        pool_start="20240101",
     )
-    by_date = {doc["date"]: doc for doc in pool}
-    assert by_date["20240103"]["signal_return"] == pytest.approx(0.2)
-    assert by_date["20240103"]["signal_status"] == "closed"
-    assert by_date["20240103"]["signal_exit_date"] == "20240120"
-    assert by_date["20240210"]["signal_return"] == pytest.approx(14.0 / 12.5 - 1.0)
-    assert by_date["20240210"]["signal_status"] == "open"
-    assert by_date["20240210"]["signal_exit_date"] == "20240220"
+    assert {doc["action"] for doc in history} == {"BUY", "SELL"}
+    assert all(doc["strategy"] == STRATEGY_KEY for doc in history)
+    assert history[0]["hist_calmar_ratio"] == 0.4
+
+
+def test_tracking_update_for_signal_closes_at_next_day_open():
+    rows = _weekday_rows(
+        "20260105",
+        [10.0, 10.2, 10.4, 10.8, 11.2],
+        opens={"20260109": 11.0},
+    )
+    bars = bars_map_from_rows(rows)
+    decision_trades = [
+        {"date": "20260106", "action": "BUY", "price": 10.2, "quantity": 0},
+        {"date": "20260108", "action": "SELL", "price": 10.8, "quantity": 0},
+        {"date": "20260109", "action": "BUY", "price": 11.2, "quantity": 0},
+    ]
+    doc = {
+        "date": "20260106",
+        "signal_date": "20260106",
+        "entry_date": "20260107",
+        "symbol": "300750.SZ",
+        "name": "宁德时代",
+        **{
+            key: value
+            for key, value in build_pool_snapshots(
+                symbol="300750.SZ",
+                name="宁德时代",
+                industry="电力设备",
+                preset=DEFAULT_PRESET,
+                params={},
+                evaluation={"trades": decision_trades},
+                rows=rows,
+                pool_start="20260106",
+            )[0].items()
+        },
+    }
+    update = tracking_update_for_signal(
+        doc,
+        trades=decision_trades,
+        bars_by_date=bars,
+        last_close=11.2,
+        last_date="20260109",
+    )
+    assert update["entry_status"] == ENTRY_FILLED
+    assert update["entry_price"] == 10.4
+    assert update["signal_status"] == SIGNAL_CLOSED
+    assert update["signal_exit_date"] == "20260109"
+    assert update["signal_exit_price"] == 11.0
+    assert update["signal_return"] == pytest.approx(11.0 / 10.4 - 1.0)
+
+
+def test_recent_bars_by_date_keeps_only_recent_window():
+    rows = _rows("20260101", [10.0 + idx for idx in range(10)])
+    recent = recent_bars_by_date(rows, rows[-1]["trade_date"], days=3)
+    assert rows[-1]["trade_date"] in recent
+    assert rows[0]["trade_date"] not in recent
 
 
 def test_screening_scheduler_runs_the_k_regime_scan():

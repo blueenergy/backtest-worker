@@ -52,6 +52,7 @@ def _closed_result(exit_price: float, buy_price: float, exit_date: str) -> Dict[
         "signal_return": (exit_price / buy_price - 1.0) if buy_price > 0 else None,
         "signal_status": "closed",
         "signal_exit_date": exit_date or None,
+        "signal_exit_price": exit_price,
     }
 
 
@@ -67,13 +68,23 @@ def _open_result(
     """Mark an open lot to the latest close, blending any realized portion."""
     exit_date = last_date or None
     if buy_price <= 0:
-        return {"signal_return": None, "signal_status": "open", "signal_exit_date": exit_date}
+        return {
+            "signal_return": None,
+            "signal_status": "open",
+            "signal_exit_date": exit_date,
+            "signal_exit_price": None,
+        }
     if last_close is None or total_qty <= 0:
         # Partial realization without a latest close: still report the
         # realized portion so the row is not silently blank when possible.
         if closed_qty > 0 and closed_qty >= total_qty:
             return _closed_result(closed_value / closed_qty, buy_price, exit_date or "")
-        return {"signal_return": None, "signal_status": "open", "signal_exit_date": exit_date}
+        return {
+            "signal_return": None,
+            "signal_status": "open",
+            "signal_exit_date": exit_date,
+            "signal_exit_price": None,
+        }
     open_qty = max(total_qty - closed_qty, 0)
     total_value = closed_value + open_qty * last_close
     avg_exit = total_value / total_qty
@@ -81,6 +92,7 @@ def _open_result(
         "signal_return": avg_exit / buy_price - 1.0,
         "signal_status": "open",
         "signal_exit_date": exit_date,
+        "signal_exit_price": avg_exit,
     }
 
 
@@ -187,6 +199,7 @@ def _event_returns(
             "signal_return": last_close / buy_price - 1.0,
             "signal_status": "open",
             "signal_exit_date": last_date or None,
+            "signal_exit_price": last_close,
         }
     return results
 
